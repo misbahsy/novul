@@ -292,6 +292,11 @@ impl Store {
         let mut rekey_mute = tx.prepare_cached(
             "UPDATE OR IGNORE mute SET group_id=?1 WHERE ecosystem=?2 AND name=?3 AND group_id IN (SELECT value FROM json_each(?4))",
         )?;
+        // Two installed versions can share an advisory but only get one row, and the last one written
+        // stays. Write the copy that is hidden by default (dev, estimated) first, so it never covers
+        // a production one.
+        let mut inputs: Vec<&FindingInput> = inputs.iter().collect();
+        inputs.sort_by_key(|f| (!f.dev && !f.inferred, !f.dev, !f.inferred, f.direct == Some(true)));
         for f in inputs {
             let aliases = serde_json::to_string(&f.aliases).unwrap_or_else(|_| "[]".into());
             rekey.execute(params![f.group_id, f.kind, f.project_path, f.ecosystem, f.name, aliases])?;
@@ -814,6 +819,20 @@ mod tests {
         assert_eq!(all[0].installed_version, "4.17.21");
         assert_eq!(all[0].first_seen_at, 100);
         assert!(s.unnotified().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dev_or_estimated_copy_never_hides_the_production_one() {
+        let prod = input("a", "minimist", "1.2.5", "CVE-1");
+        let dev = FindingInput { dev: true, ..input("a", "minimist", "0.0.8", "CVE-1") };
+        let estimated = FindingInput { inferred: true, ..input("a", "minimist", "1.0.0", "CVE-1") };
+        for order in [[&prod, &dev, &estimated], [&estimated, &dev, &prod], [&dev, &prod, &estimated]] {
+            let (_d, s) = store();
+            write(&s, "a", &order.map(Clone::clone), 100);
+            let open = s.open_findings().unwrap();
+            assert_eq!(open.len(), 1);
+            assert_eq!((open[0].installed_version.as_str(), open[0].dev, open[0].inferred), ("1.2.5", false, false));
+        }
     }
 
     #[test]

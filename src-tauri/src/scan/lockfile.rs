@@ -276,14 +276,16 @@ pub fn parse_output(json: &str) -> Result<Vec<LockfileScan>, String> {
         let scan = &mut scans[idx];
         for pkg in &result.packages {
             let info = &pkg.package;
-            if scan.packages.iter().any(|p| p.name == info.name && p.version == info.version) {
+            let dev = pkg.dependency_groups.iter().any(|g| g == "dev");
+            if let Some(p) = scan.packages.iter_mut().find(|p| p.name == info.name && p.version == info.version) {
+                p.dev &= dev; // one production copy is enough
                 continue;
             }
             scan.packages.push(ScannedPackage {
                 ecosystem: info.ecosystem.clone(),
                 name: info.name.clone(),
                 version: info.version.clone(),
-                dev: pkg.dependency_groups.iter().any(|g| g == "dev"),
+                dev,
                 inferred,
                 vulns: pkg.groups.iter().filter_map(|g| vuln_group(pkg, g)).collect(),
             });
@@ -502,6 +504,14 @@ mod tests {
 
     #[test]
     fn bad_json_is_an_error_and_empty_results_are_fine() {
+        // the same version listed as dev and as production is production
+        for groups in [r#"["dev"]"#, "[]"].iter().zip(["[]", r#"["dev"]"#]) {
+            let pkg = |g: &str| format!(r#"{{"package":{{"name":"a","version":"1.0.0","ecosystem":"npm"}},"dependency_groups":{g}}}"#);
+            let json = format!(r#"{{"results":[{{"source":{{"path":"/p/x","type":"lockfile"}},"packages":[{},{}]}}]}}"#, pkg(groups.0), pkg(groups.1));
+            let scans = parse_output(&json).unwrap();
+            assert_eq!(scans[0].packages.len(), 1);
+            assert!(!scans[0].packages[0].dev);
+        }
         assert!(parse_output("not json").is_err());
         assert!(parse_output("{}").unwrap().is_empty());
         assert!(parse_output(r#"{"results":[]}"#).unwrap().is_empty());

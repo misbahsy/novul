@@ -63,6 +63,8 @@
               <code class="sel">{t.command}</code><CopyBtn text={() => t.command!} />
               {#if runnable(t)}<button class="run" onclick={() => onrun(t)}>Run fix</button>{/if}
             </div>
+          {:else if g.verb === "remove"}
+            <div class="path">Remove it by hand: delete it, or the package that pulls it in, from this project, then reinstall</div>
           {/if}
         </div>
       {/each}

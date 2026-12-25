@@ -168,7 +168,7 @@ export function groupFixes(items: Item[]): Fix[] {
     fix.advisories = [...adv.values()].sort((a, b) => RANK[a.priority] - RANK[b.priority] || (b.score ?? 0) - (a.score ?? 0));
     fix.targets = [...tgt.values()].map(({ inst, ...t }) => ({ ...t, installed: [...inst] }));
     fix.targets.sort((a, b) => a.name.localeCompare(b.name));
-    fix.verb = fix.fixed ? "upgrade" : fix.worst === 0 && fix.targets.some((t) => t.command) ? "remove" : "none";
+    fix.verb = fix.fixed ? "upgrade" : fix.worst === 0 ? "remove" : "none";
     out.push(fix);
   }
   const first = (x: Fix) => (x.verb === "none" ? 2 : x.worst === 0 ? 0 : 1);
@@ -286,13 +286,13 @@ export function headline(m: Model, ov: Overview | null): Headline {
   if (vulns > 0) sub.push(plural(vulns, "known vulnerability", "known vulnerabilities") + (ov.projects ? ` across ${plural(ov.projects, "project")}` : ""));
   if (exp) sub.push(`${fmt(exp)} actively exploited`);
   if (m.secrets) sub.push(plural(m.secrets, "exposed secret"));
-  if (!sub.length) sub.push(m.hiddenDev ? `${plural(m.hiddenDev, "dev-only issue")} hidden` : `Checked ${plural(ov.projects, "project")} and ${plural(ov.packages, "package")}`);
+  if (!sub.length) sub.push(m.hiddenDev ? `${plural(m.hiddenDev, "dev-only issue")} hidden` : m.hiddenEstimated ? `${plural(m.hiddenEstimated, "estimated issue")} hidden` : `Checked ${plural(ov.projects, "project")} and ${plural(ov.packages, "package")}`);
 
   const title: Part[][] = act
     ? [[{ t: fmt(act), c: mal ? "var(--s-malicious)" : "var(--s-exploited)" }, { t: ` ${act === 1 ? "issue" : "issues"} on this Mac` }], [{ t: act === 1 ? "needs attention now" : "need attention now" }]]
     : crit
       ? [[{ t: fmt(crit), c: "var(--s-critical)" }, { t: ` critical ${crit === 1 ? "issue" : "issues"}` }], [{ t: "on this Mac" }]]
-      : m.total || m.hiddenDev
+      : m.total || m.hiddenDev || m.hiddenEstimated
         ? [[{ t: "Nothing urgent" }], [{ t: "on this Mac" }]]
         : [[{ t: "No known vulnerabilities" }], [{ t: "on this Mac" }]];
   return { title, sub, checking: false };
