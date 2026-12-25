@@ -8,18 +8,18 @@ const PRODUCTS: [&str; 5] = ["nodejs", "python", "php", "go", "ruby"];
 
 /// The endoflife.date documents for every runtime NoVul knows
 /// (https://endoflife.date/api/v1/products/<product>/), fetched whether or not it is installed.
-/// A product that fails to load is left out.
-pub async fn fetch_all(client: &reqwest::Client) -> HashMap<&'static str, Value> {
-    let mut out = HashMap::new();
+/// A product that fails to load is left out and its error returned.
+pub async fn fetch_all(client: &reqwest::Client) -> (HashMap<&'static str, Value>, Vec<String>) {
+    let (mut out, mut failed) = (HashMap::new(), vec![]);
     for p in PRODUCTS {
         match fetch(client, p).await {
             Ok(doc) => {
                 out.insert(p, doc);
             }
-            Err(e) => log::warn!("endoflife.date {p}: {e}"),
+            Err(e) => failed.push(format!("{p}: {e}")),
         }
     }
-    out
+    (out, failed)
 }
 
 /// One runtime's status from `fetch_all`'s documents (node->nodejs, python, php, go, ruby).
@@ -170,9 +170,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreachable_products_are_reported_not_silently_dropped() {
+        let offline = reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap()).build().unwrap();
+        let (docs, failed) = fetch_all(&offline).await;
+        assert!(docs.is_empty());
+        assert_eq!(failed.len(), PRODUCTS.len());
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn feeds_live_eol() {
-        let docs = fetch_all(&reqwest::Client::new()).await;
+        let (docs, _) = fetch_all(&reqwest::Client::new()).await;
         assert_eq!(docs.len(), PRODUCTS.len());
         let s = check(&docs, "node", "25.6.1", "/x");
         assert_eq!(s.cycle.as_deref(), Some("25"));
