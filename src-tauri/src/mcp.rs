@@ -44,7 +44,7 @@ fn tools() -> Value {
         },
         {
             "name": "rescan",
-            "description": "Rescan lockfiles with NoVul and return the remaining open findings for them. Call this after fixing dependencies and running the project's tests, to confirm the findings are gone. Takes lockfile paths or project directories; takes seconds to a minute.",
+            "description": "Rescan lockfiles with NoVul and return the remaining open findings for them. Call this after fixing dependencies and running the project's tests, to confirm the findings are gone. Takes lockfile paths or project directories; takes seconds to a minute. not_scanned lists lockfiles that could not be scanned: never report those as clean.",
             "inputSchema": {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string"}, "description": "Lockfiles or project directories"}}, "required": ["paths"]},
             "annotations": {"title": "Rescan", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
         }
@@ -87,15 +87,15 @@ fn call_tool(db: &Path, name: &str, args: &Value) -> Result<Value, String> {
             if paths.is_empty() {
                 return Err("paths must not be empty".into());
             }
-            let (scanned, warning) = cli::rescan(db, &paths)?;
+            let cli::Rescan { scanned, not_scanned, warning } = cli::rescan(db, &paths)?;
             let q = Query {
-                projects: scanned.clone(),
+                projects: [&scanned[..], &not_scanned[..]].concat(),
                 limit: Some(cap(None)),
                 ..Default::default()
             };
             let (total, findings) = cli::findings_json(db, &q)?;
             Ok(
-                json!({"scanned": scanned, "warning": warning, "remaining": total, "findings": findings}),
+                json!({"scanned": scanned, "not_scanned": not_scanned, "warning": warning, "remaining": total, "findings": findings}),
             )
         }
         _ => Err(format!("unknown tool: {name}")),

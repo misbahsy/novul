@@ -120,8 +120,7 @@ const npmCommand = (lock: string, name: string, fixed: string) =>
     : lock.endsWith("yarn.lock") ? `yarn add ${name}@${fixed}` : `npm install ${name}@${fixed}`;
 
 function fixCommand(ecosystem: string, lock: string, name: string, fixed: string | null, malicious: boolean) {
-  if (malicious) return `npm uninstall ${name}`;
-  if (!fixed) return null;
+  if (malicious || !fixed) return null;
   if (ecosystem === "Homebrew" || ecosystem === "Runtime") return `brew upgrade ${name.split("@")[0]}`;
   if (ecosystem === "npm") return npmCommand(lock, name, fixed);
   if (ecosystem === "PyPI") return `uv add '${name}>=${fixed}'`;

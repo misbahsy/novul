@@ -19,7 +19,7 @@
     <div class="top">
       <button class="name" onclick={() => ondetail(f)}>
         <i class="dot"></i><b class="mono">{f.name}</b>
-        <span class="fp mono" title="First 8 hex characters of a hash of the value. The value itself is never stored.">fingerprint {f.installed_version}</span>
+        <span class="fp mono" title="Identifies the file and the kind of secret, not the value: it stays the same after you rotate the key. The value itself is never stored.">id {f.installed_version}</span>
       </button>
       {#if f.fix_command}<CopyBtn cls="chip act" label="chmod 600" text={() => f.fix_command!} />{/if}
     </div>

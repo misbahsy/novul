@@ -39,6 +39,19 @@ fn excluded(name: &str, exclusions: &[String]) -> bool {
     })
 }
 
+/// The lockfile at `path` with its manifest; None when the file name isn't a lockfile NoVul knows.
+pub fn lockfile_at(path: &Path) -> Option<Lockfile> {
+    let name = path.file_name()?.to_string_lossy();
+    let ecosystem = ecosystem_for(&name)?;
+    let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let manifest = if name.starts_with("requirements") || name == "go.mod" {
+        Some(path.to_path_buf())
+    } else {
+        manifest_name(&name).map(|m| root.join(m)).filter(|m| m.is_file())
+    };
+    Some(Lockfile { path: path.to_path_buf(), root, ecosystem: ecosystem.to_string(), manifest })
+}
+
 /// Walk `roots` (gitignore-aware, skipping hidden dirs and any dir whose name matches an
 /// exclusion glob such as "node_modules" or "archive*", max depth 8) and return every lockfile.
 pub fn discover(roots: &[PathBuf], exclusions: &[String]) -> Vec<Lockfile> {
@@ -60,16 +73,9 @@ pub fn discover(roots: &[PathBuf], exclusions: &[String]) -> Vec<Lockfile> {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy();
-            let Some(ecosystem) = ecosystem_for(&name) else { continue };
-            let path = entry.path().to_path_buf();
-            let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-            let manifest = if name.starts_with("requirements") || name == "go.mod" {
-                Some(path.clone())
-            } else {
-                manifest_name(&name).map(|m| root_dir.join(m)).filter(|m| m.is_file())
-            };
-            found.insert(path.clone(), Lockfile { path, root: root_dir, ecosystem: ecosystem.to_string(), manifest });
+            if let Some(lf) = lockfile_at(entry.path()) {
+                found.insert(lf.path.clone(), lf);
+            }
         }
     }
     // A requirements*.txt next to a Python lockfile only repeats it with less exact versions. It

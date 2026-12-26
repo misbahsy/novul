@@ -65,7 +65,7 @@ pub fn main(args: Vec<String>) -> i32 {
         }
     }
     let Some(db) = db else { return 2 };
-    if !matches!(job.as_str(), "full" | "full-first" | "secrets" | "tick" | "rescan") {
+    if !matches!(job.as_str(), "full" | "full-first" | "secrets" | "tick" | "rescan" | "rescan-named") {
         return 2;
     }
     let Ok(store) = Store::open(Path::new(&db)) else { return 1 };
@@ -74,7 +74,8 @@ pub fn main(args: Vec<String>) -> i32 {
     rt.block_on(async {
         match job.as_str() {
             "tick" => job_.tick().await,
-            "rescan" => job_.rescan_pass(lockfiles).await,
+            "rescan" => job_.rescan_pass(lockfiles, false).await,
+            "rescan-named" => job_.rescan_pass(lockfiles, true).await,
             "secrets" => job_.secrets_scan().await,
             _ => job_.full_scan().await,
         }

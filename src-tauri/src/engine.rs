@@ -3,7 +3,7 @@
 use crate::feeds::{hibp::fetch_breaches, kev::fetch_kev};
 use crate::inventory::{aitools::{tool_findings, BinCache}, globals::global_findings};
 use crate::scan::leaks::{project_folders, secret_findings, Cache as SecretCache};
-use crate::inventory::{discover::{discover, ecosystem_for}, manifest::direct_deps, runtimes::detect_runtimes};
+use crate::inventory::{discover::{discover, ecosystem_for, lockfile_at}, manifest::direct_deps, runtimes::detect_runtimes};
 use crate::model::*;
 use crate::scan::{brew::brew_vulns, eol, fix::fix_command, lockfile::{scan_lockfiles, Offline}, osv::querybatch};
 use crate::store::{FindingInput, LocationRow, Store};
@@ -385,7 +385,9 @@ impl Job<'_> {
                 errors.push(e.to_string());
             }
         }
+        let failed = errors.len();
         self.scan_batches(found, true, &mut errors).await;
+        let scanned = errors.len() == failed;
         self.lap("lockfiles (osv-scanner)", &mut t);
         (self.report)(Event::progress(None, "machine"));
         // `brew vulns` always asks the OSV API and has no offline mode
@@ -401,7 +403,8 @@ impl Job<'_> {
         self.refresh_epss(&mut errors).await;
         self.lap("kev+epss", &mut t);
         if !s.private_mode {
-            if let Err(e) = self.check_osv(true).await {
+            // when a batch failed, changed advisories are left for the next tick to rescan
+            if let Err(e) = self.check_osv(scanned).await {
                 errors.push(e);
             }
         }
@@ -459,12 +462,16 @@ impl Job<'_> {
         }
         match self.check_osv(false).await {
             Ok((paths, deferred)) => {
+                let failed = errors.len();
                 if !paths.is_empty() {
-                    let lockfiles = self.lockfiles_for(&paths).await;
+                    let lockfiles = self.lockfiles_for(&paths, false).await;
                     self.scan_batches(lockfiles, false, &mut errors).await;
                 }
-                if let Err(e) = self.store.set_package_ids(deferred.iter().map(|(k, v)| (k, v))) {
-                    errors.push(e.to_string());
+                // after a failed rescan the new ids stay unknown, so the next tick tries again
+                if errors.len() == failed {
+                    if let Err(e) = self.store.set_package_ids(deferred.iter().map(|(k, v)| (k, v))) {
+                        errors.push(e.to_string());
+                    }
                 }
                 let _ = self.store.set_meta("last_check_at", &now().to_string());
             }
@@ -478,9 +485,11 @@ impl Job<'_> {
         self.store.settings().private_mode.then(Offline::new)
     }
 
-    pub async fn rescan_pass(&self, paths: Vec<String>) {
+    /// `named`: the user asked for exactly these lockfiles (CLI, MCP), so they are scanned even
+    /// outside the watched folders. Otherwise a new lockfile must be one that discovery finds.
+    pub async fn rescan_pass(&self, paths: Vec<String>, named: bool) {
         let mut errors = vec![];
-        let lockfiles = self.lockfiles_for(&paths).await;
+        let lockfiles = self.lockfiles_for(&paths, named).await;
         let _ = self.store.resolve_deleted_secrets(now());
         self.scan_batches(lockfiles, false, &mut errors).await;
         self.finish(errors);
@@ -488,13 +497,15 @@ impl Job<'_> {
 
     /// Known projects come from the store; new lockfiles need a discovery walk to find their manifest.
     /// Lockfiles that no longer exist are removed.
-    async fn lockfiles_for(&self, paths: &[String]) -> Vec<Lockfile> {
+    async fn lockfiles_for(&self, paths: &[String], named: bool) -> Vec<Lockfile> {
         let (mut out, mut gone, mut unknown) = (vec![], vec![], HashSet::new());
         for p in paths {
             if !Path::new(p).exists() {
                 gone.push(p.clone());
             } else if let Some(lf) = self.store.lockfile(p) {
                 out.push(lf);
+            } else if named {
+                out.extend(lockfile_at(Path::new(p)));
             } else {
                 unknown.insert(PathBuf::from(p));
             }
@@ -750,10 +761,14 @@ impl Job<'_> {
             Err(e) => return errors.push(e),
         };
         // every product is fetched, installed or not, so the requests say nothing about this Mac
-        let docs = eol::fetch_all(&client).await;
+        let (docs, failed) = eol::fetch_all(&client).await;
         let statuses: Vec<RuntimeStatus> = detected.iter().map(|(kind, version, path)| eol::check(&docs, kind, version, path)).collect();
         let inputs: Vec<FindingInput> = statuses.iter().filter_map(runtime_finding).collect();
         let _ = self.store.set_runtimes(&statuses);
+        // like `machine`: a source that fails keeps its previous findings
+        if !failed.is_empty() {
+            return errors.extend(failed);
+        }
         if let Err(e) = self.store.sync_kind("runtime", &inputs, now()) {
             errors.push(format!("store: {e}"));
         }
@@ -797,6 +812,20 @@ mod tests {
         r.is_eol = false;
         r.behind = false;
         assert!(runtime_finding(&r).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_named_lockfile_outside_the_watched_folders_is_scanned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("novul.db")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("app")).unwrap();
+        let lock = tmp.path().join("app/package-lock.json");
+        std::fs::write(&lock, "{}").unwrap();
+        let job = Job { store: &store, report: &|_| {} };
+        let paths = [lock.to_string_lossy().into_owned()];
+        let named = job.lockfiles_for(&paths, true).await;
+        assert_eq!(named.iter().map(|l| &l.path).collect::<Vec<_>>(), [&lock]);
+        assert!(job.lockfiles_for(&paths, false).await.is_empty(), "the file watcher still follows the settings");
     }
 
     #[test]

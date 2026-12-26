@@ -403,7 +403,7 @@ fn known_lockfiles(db: &Path) -> Vec<String> {
 /// The lockfiles to rescan for each argument: the file itself, or every lockfile in a folder.
 /// Known paths under it that no longer exist are included too, so the worker drops them and
 /// resolves their findings (secrets as well), also when the whole folder was deleted.
-pub fn resolve_lockfiles(args: &[String], known: &[String]) -> Result<Vec<String>, String> {
+pub fn resolve_lockfiles(args: &[String], known: &[String], exclusions: &[String]) -> Result<Vec<String>, String> {
     let mut out = vec![];
     for a in args {
         let p = absolute(a);
@@ -418,7 +418,7 @@ pub fn resolve_lockfiles(args: &[String], known: &[String]) -> Result<Vec<String
             }
             out.push(p.to_string_lossy().into_owned());
         } else if p.is_dir() {
-            let found = discover(&[p], &Settings::default().exclusions);
+            let found = discover(&[p], exclusions);
             if found.is_empty() && gone.is_empty() {
                 return Err(format!("no lockfiles found in {a}"));
             }
@@ -439,16 +439,64 @@ pub fn resolve_lockfiles(args: &[String], known: &[String]) -> Result<Vec<String
     Ok(out)
 }
 
+/// A lockfile's path with its folder's symlinks and `..` resolved.
+fn real_path(p: &str) -> Option<PathBuf> {
+    let p = Path::new(p);
+    Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?))
+}
+
+/// Each path the way NoVul already stores it (`./app` and a symlinked folder are the same project),
+/// else its real path.
+fn as_known(lockfiles: Vec<String>, known: &[String]) -> Vec<String> {
+    let known: HashMap<PathBuf, &String> = known.iter().filter_map(|k| Some((real_path(k)?, k))).collect();
+    let mut out: Vec<String> = lockfiles
+        .into_iter()
+        .map(|p| match real_path(&p) {
+            Some(real) => known.get(&real).map_or_else(|| real.to_string_lossy().into_owned(), |k| k.to_string()),
+            None => p,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Splits `lockfiles` into those with a result stored since `since` (or deleted, so nothing to
+/// scan) and those the worker did not scan.
+fn split_scanned(conn: &Connection, lockfiles: Vec<String>, since: i64) -> (Vec<String>, Vec<String>) {
+    lockfiles.into_iter().partition(|p| {
+        !Path::new(p).exists()
+            || conn
+                .query_row("SELECT last_scanned_at >= ?2 FROM project WHERE lockfile_path=?1", rusqlite::params![p, since], |r| r.get(0))
+                .unwrap_or(false)
+    })
+}
+
+pub struct Rescan {
+    pub scanned: Vec<String>,
+    /// Lockfiles that were asked for but have no new result: nothing is known about them.
+    pub not_scanned: Vec<String>,
+    /// The scan's error text, if any.
+    pub warning: Option<String>,
+}
+
 /// Rescan lockfiles with the worker job (same code path as the app's `--worker rescan`).
-/// Returns the lockfiles scanned and the scan error text, if any.
-pub fn rescan(db: &Path, args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+pub fn rescan(db: &Path, args: &[String]) -> Result<Rescan, String> {
     if !db.exists() {
         return Err(MISSING_DB.into());
     }
-    let lockfiles = resolve_lockfiles(args, &known_lockfiles(db))?;
+    let exclusions = open_ro(db)?
+        .query_row("SELECT value FROM meta WHERE key='settings'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+        .unwrap_or_default()
+        .exclusions;
+    let known = known_lockfiles(db);
+    let lockfiles = as_known(resolve_lockfiles(args, &known, &exclusions)?, &known);
+    let since = crate::engine::now();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let status = std::process::Command::new(exe)
-        .args(["--worker", "rescan", "--db"])
+        .args(["--worker", "rescan-named", "--db"])
         .arg(db)
         .arg("--lockfiles")
         .args(&lockfiles)
@@ -458,16 +506,13 @@ pub fn rescan(db: &Path, args: &[String]) -> Result<(Vec<String>, Option<String>
     if !status.success() {
         return Err(format!("scan failed ({status})"));
     }
-    let err = open_ro(db)
+    let conn = open_ro(db)?;
+    let warning = conn
+        .query_row("SELECT value FROM meta WHERE key='last_error'", [], |r| r.get::<_, String>(0))
         .ok()
-        .and_then(|c| {
-            c.query_row("SELECT value FROM meta WHERE key='last_error'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-        })
         .filter(|e| !e.is_empty());
-    Ok((lockfiles, err))
+    let (scanned, not_scanned) = split_scanned(&conn, lockfiles, since);
+    Ok(Rescan { scanned, not_scanned, warning })
 }
 
 /// A full scan the way the app runs one: the `full` worker job, then `secrets`. Progress goes to
@@ -741,15 +786,22 @@ fn run(cmd: Cmd) -> Result<(), String> {
             } else {
                 paths
             };
-            let (lockfiles, err) = rescan(&db, &paths)?;
-            if let Some(e) = err {
+            let r = rescan(&db, &paths)?;
+            if let Some(e) = &r.warning {
                 eout!("warning: {e}");
             }
-            let (total, rows) = select(&open_ro(&db)?, &scan_scope(&lockfiles))?;
+            // earlier findings of a lockfile that failed now are still worth showing
+            let all = [&r.scanned[..], &r.not_scanned[..]].concat();
+            let (total, rows) = select(&open_ro(&db)?, &scan_scope(&all))?;
             if !json {
-                out!("Scanned {} lockfile(s).", lockfiles.len());
+                out!("Scanned {} of {} lockfile(s).", r.scanned.len(), all.len());
             }
-            print_findings(total, &rows, json);
+            if json || !rows.is_empty() || !r.scanned.is_empty() {
+                print_findings(total, &rows, json);
+            }
+            if !r.not_scanned.is_empty() {
+                return Err(format!("Not scanned, so nothing is known about them:\n  {}", r.not_scanned.join("\n  ")));
+            }
         }
     }
     Ok(())
@@ -856,10 +908,56 @@ pub mod tests {
         let known = [s(&live.join("package-lock.json")), s(&live.join("sub/uv.lock")), s(&tmp.path().join("gone/a/uv.lock")), s(&tmp.path().join("gone-not/uv.lock"))];
 
         // the whole folder is deleted: its known lockfiles go to the worker, which removes them
-        assert_eq!(resolve_lockfiles(&[s(&tmp.path().join("gone"))], &known).unwrap(), [known[2].clone()]);
+        assert_eq!(resolve_lockfiles(&[s(&tmp.path().join("gone"))], &known, &[]).unwrap(), [known[2].clone()]);
         // a deleted subproject inside a folder that still exists
-        assert_eq!(resolve_lockfiles(&[s(&live)], &known).unwrap(), [known[0].clone(), known[1].clone()]);
-        assert!(resolve_lockfiles(&[s(&tmp.path().join("never"))], &known).unwrap_err().contains("does not exist"));
+        assert_eq!(resolve_lockfiles(&[s(&live)], &known, &[]).unwrap(), [known[0].clone(), known[1].clone()]);
+        assert!(resolve_lockfiles(&[s(&tmp.path().join("never"))], &known, &[]).unwrap_err().contains("does not exist"));
+    }
+
+    #[test]
+    fn excluded_folders_are_not_claimed_as_scanned() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in ["app", "skipme"] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+            std::fs::write(tmp.path().join(d).join("uv.lock"), "").unwrap();
+        }
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let ex = ["skipme".to_string()];
+        assert_eq!(resolve_lockfiles(&[s(tmp.path())], &[], &ex).unwrap(), [s(&tmp.path().join("app/uv.lock"))]);
+        // named itself, the folder is scanned
+        assert_eq!(resolve_lockfiles(&[s(&tmp.path().join("skipme"))], &[], &ex).unwrap(), [s(&tmp.path().join("skipme/uv.lock"))]);
+    }
+
+    #[test]
+    fn a_path_is_matched_to_the_project_it_is_stored_as() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("real/app")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let s = |p: &str| base.join(p).to_string_lossy().into_owned();
+        let known = [s("link/app/uv.lock")];
+        assert_eq!(as_known(vec![s("real/app/uv.lock"), s("real/./app/../app/uv.lock")], &known), known);
+        assert_eq!(as_known(vec![s("link/app/yarn.lock")], &known), [s("real/app/yarn.lock")]);
+        assert_eq!(as_known(vec![s("gone/uv.lock")], &known), [s("gone/uv.lock")]);
+    }
+
+    #[test]
+    fn lockfiles_without_a_new_result_are_reported_as_not_scanned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("novul.db");
+        let store = Store::open(&db).unwrap();
+        let path = |d: &str| tmp.path().join(d).join("uv.lock");
+        for (d, scanned_at) in [("fresh", Some(200)), ("stale", Some(100)), ("unknown", None)] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+            std::fs::write(path(d), "").unwrap();
+            if let Some(t) = scanned_at {
+                store.write_project(&crate::inventory::discover::lockfile_at(&path(d)).unwrap(), &[], &[], t).unwrap();
+            }
+        }
+        let s = |d: &str| path(d).to_string_lossy().into_owned();
+        let (scanned, not) = split_scanned(&open_ro(&db).unwrap(), vec![s("deleted"), s("fresh"), s("stale"), s("unknown")], 200);
+        assert_eq!(scanned, [s("deleted"), s("fresh")]);
+        assert_eq!(not, [s("stale"), s("unknown")]);
     }
 
     #[test]
